@@ -35,6 +35,6 @@ pub use uuid::Uuid;
 pub use chrono;
 
 /// Re-exported chrono-tz module, for the time zone taken by
-/// [`Task::next_occurrence`].
+/// [`Task::upcoming_occurrences`] and [`TaskData::upcoming_occurrences`].
 #[cfg(feature = "iterative-tasks")]
 pub use chrono_tz;
