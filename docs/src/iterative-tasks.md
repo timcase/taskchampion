@@ -112,6 +112,8 @@ The successor's `iter_count` is one greater than the completed instance's. If th
 
 Note: because completing a task makes its own status `Completed`, the handle used to complete it now refers to the completed occurrence.
 
+To find the next date without completing anything, for example to show it or to lay a series out on a calendar, call `Task::next_occurrence()`. It returns the date the successor's anchor would get, or `None` if the series has run out. Passing each result back in as `from` steps the series forward.
+
 Because there is only ever one live task in a series, it is not possible to end up with multiple pending tasks that are all copies of each other. Since the successor UUIDs are deterministic, two replicas completing the same task before syncing converge to a single completed task and a single successor task.
 
 ### Ending a Series

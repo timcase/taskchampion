@@ -447,13 +447,52 @@ impl Task {
         }
     }
 
+    /// The date of the occurrence after this one in an iterative series.
+    ///
+    /// This is the date that completing the task at `completed_at` would give
+    /// its successor's anchor, its highest-priority date of `due`,
+    /// `scheduled` and `wait`, with the schedule computed in `tz`. The task is
+    /// not changed. It returns `None` when the series has run out, either by
+    /// the rule's `UNTIL` or by its `COUNT`, and an error when the task lacks
+    /// a usable `iter`, `iter_type` or anchor date. The task's status is not
+    /// checked, so a pending task with `iter` and `iter_type` can be
+    /// previewed before it is made iterative.
+    ///
+    /// `from` replaces the task's anchor date, so a caller can project a
+    /// series forward by passing each result back in. A `chained` series
+    /// counts from `completed_at`, not from the anchor, so `from` has no
+    /// effect on it: project it by passing each result back in as
+    /// `completed_at` instead. `COUNT` is checked
+    /// against this task's `iter_count` alone, which a projection does not
+    /// advance.
+    ///
+    /// Times are truncated to whole seconds, as rules cannot represent less.
     #[cfg(feature = "iterative-tasks")]
-    fn set_iterative_completed(&mut self, tz: rrule::Tz, ops: &mut Operations) -> Result<()> {
-        let now = utc_timestamp(utc_now().timestamp());
+    pub fn next_occurrence(
+        &self,
+        from: Option<DateTime<Utc>>,
+        completed_at: DateTime<Utc>,
+        tz: chrono_tz::Tz,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let from = from.map(|t| utc_timestamp(t.timestamp()));
+        let completed_at = utc_timestamp(completed_at.timestamp());
+        let (_, next, _) = self.schedule_next(from, completed_at, rrule::Tz::Tz(tz))?;
+        Ok(next)
+    }
+
+    /// Compute the next anchor date of an iterative series.
+    ///
+    /// Returns the current anchor in `tz`, the next anchor or `None` if the
+    /// series is exhausted, and the current position in the series.
+    #[cfg(feature = "iterative-tasks")]
+    fn schedule_next(
+        &self,
+        from: Option<Timestamp>,
+        completed_at: Timestamp,
+        tz: rrule::Tz,
+    ) -> Result<(DateTime<rrule::Tz>, Option<Timestamp>, u32)> {
         let uuid = self.get_uuid();
 
-        // Compute the next occurrence's date from the current schedule before
-        // changing anything.
         let iter_type = match self.data.get("iter_type") {
             Some(t) => IterType::from_str(t)
                 .map_err(|e| Error::Iterative(format!("Couldn't parse iter type {}", e)))?,
@@ -492,16 +531,17 @@ impl Task {
             let set = set.limit();
             (&set).into_iter().find(|d| *d > cutoff).map(|d| d.to_utc())
         };
-        // Anchor the schedule off the highest-priority present date.
-        let anchor_old = self
-            .schedule_anchor()
+        // Anchor the schedule off `from`, or else the highest-priority
+        // present date.
+        let anchor_old = from
+            .or_else(|| self.schedule_anchor())
             .map(|t| t.with_timezone(&tz))
             .ok_or_else(|| {
                 Error::Iterative(format!(
                     "Task {uuid}: has no due, scheduled or wait date to schedule from. Add one with `task edit`."
                 ))
             })?;
-        let now_local = utc_now().with_timezone(&tz);
+        let now_local = completed_at.with_timezone(&tz);
         let next_anchor = match iter_type {
             IterType::Fixed => {
                 // First occurrence strictly after the anchor date.
@@ -548,8 +588,8 @@ impl Task {
             }
         };
 
-        // Spawn the next instance only if the schedule yields a future occurrence
-        // and the series has not reached its rrule COUNT length.
+        // There is a next occurrence only if the schedule yields one and the
+        // series has not reached its rrule COUNT length.
         let cap = unvalidated.get_count();
         let pos = match self.data.get("iter_count") {
             Some(s) => s.parse::<u32>().map_err(|e| {
@@ -559,10 +599,18 @@ impl Task {
             })?,
             None => 1,
         };
-        if cap.is_none_or(|c| pos.saturating_add(1) <= c) {
-            if let Some(next_anchor) = next_anchor {
-                self.spawn_successor(next_anchor, anchor_old, pos, now, tz, ops)?;
-            }
+        let next_anchor = next_anchor.filter(|_| cap.is_none_or(|c| pos.saturating_add(1) <= c));
+        Ok((anchor_old, next_anchor, pos))
+    }
+
+    #[cfg(feature = "iterative-tasks")]
+    fn set_iterative_completed(&mut self, tz: rrule::Tz, ops: &mut Operations) -> Result<()> {
+        let now = utc_timestamp(utc_now().timestamp());
+        // Compute the next occurrence's date from the current schedule before
+        // changing anything.
+        let (anchor_old, next_anchor, pos) = self.schedule_next(None, now, tz)?;
+        if let Some(next_anchor) = next_anchor {
+            self.spawn_successor(next_anchor, anchor_old, pos, now, tz, ops)?;
         }
         // Finally, complete the task.
         self.set_value(
@@ -2963,5 +3011,109 @@ mod test_setup_iterative_task {
         assert_eq!(task.get_value("iter_type"), Some("fixed"));
         task.set_iter_type(Some("fixed+"), &mut ops).unwrap();
         assert_eq!(task.get_value("iter_type"), Some("fixed+"));
+    }
+
+    #[tokio::test]
+    async fn test_next_occurrence_matches_successor() {
+        // For each type, the preview equals the successor that completing at
+        // the same moment creates, and the preview changes nothing.
+        for iter_type in ["fixed", "fixed+", "chained"] {
+            mock_tz::set(rrule::Tz::UTC);
+            mock_time::set(time_start());
+            let (mut replica, mut task, mut ops, uuid) =
+                setup_iterative_task("weekly", iter_type).await;
+            mock_time::set(time_twenty_four_days_later());
+            let before = ops.len();
+            let preview = task
+                .next_occurrence(None, time_twenty_four_days_later(), chrono_tz::UTC)
+                .unwrap();
+            assert_eq!(ops.len(), before, "{iter_type}: preview records nothing");
+            task.done(&mut ops).unwrap();
+            replica.commit_operations(ops).await.unwrap();
+            mock_time::reset();
+            mock_tz::reset();
+            let succ = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
+            assert_eq!(preview, succ.get_due(), "{iter_type}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_next_occurrence_from_projects_forward() {
+        mock_time::set(time_start());
+        let (_replica, task, _ops, _uuid) = setup_iterative_task("weekly", "fixed").await;
+        mock_time::reset();
+        let mut from = None;
+        let mut got = vec![];
+        for _ in 0..3 {
+            let next = task
+                .next_occurrence(from, time_start(), chrono_tz::UTC)
+                .unwrap()
+                .unwrap();
+            got.push(next);
+            from = Some(next);
+        }
+        let week = chrono::Duration::weeks(1);
+        assert_eq!(
+            got,
+            vec![
+                time_start() + week,
+                time_start() + week * 2,
+                time_start() + week * 3
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_next_occurrence_uses_given_zone() {
+        // Daily at 08:00 EST, the day before spring-forward: in New York the
+        // next one is 08:00 EDT, 12:00 UTC.
+        let at = Utc.with_ymd_and_hms(2026, 3, 7, 13, 0, 0).unwrap();
+        mock_time::set(at);
+        let (_replica, task, _ops, _uuid) = setup_iterative_task("daily", "fixed").await;
+        mock_time::reset();
+        assert_eq!(
+            task.next_occurrence(None, at, chrono_tz::America::New_York)
+                .unwrap(),
+            Some(Utc.with_ymd_and_hms(2026, 3, 8, 12, 0, 0).unwrap())
+        );
+        assert_eq!(
+            task.next_occurrence(None, at, chrono_tz::UTC).unwrap(),
+            Some(Utc.with_ymd_and_hms(2026, 3, 8, 13, 0, 0).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_next_occurrence_none_when_series_used_up() {
+        mock_time::set(time_start());
+        let (_replica, task, _ops, _uuid) =
+            setup_iterative_task("FREQ=DAILY;COUNT=1", "fixed").await;
+        let (_replica2, task2, _ops2, _uuid2) =
+            setup_iterative_task("FREQ=DAILY;UNTIL=20260101T120000Z", "fixed").await;
+        mock_time::reset();
+        assert_eq!(
+            task.next_occurrence(None, time_start(), chrono_tz::UTC)
+                .unwrap(),
+            None,
+            "COUNT reached"
+        );
+        assert_eq!(
+            task2
+                .next_occurrence(None, time_start(), chrono_tz::UTC)
+                .unwrap(),
+            None,
+            "UNTIL passed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_next_occurrence_errors_without_iter() {
+        let mut replica = Replica::new(InMemoryStorage::new());
+        let mut ops = Operations::new();
+        let mut task = replica.create_task(Uuid::new_v4(), &mut ops).await.unwrap();
+        task.set_due(Some(time_start()), &mut ops).unwrap();
+        assert!(matches!(
+            task.next_occurrence(None, time_start(), chrono_tz::UTC),
+            Err(Error::Iterative(_))
+        ));
     }
 }
