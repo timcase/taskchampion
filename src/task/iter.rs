@@ -68,6 +68,32 @@ pub(super) fn bake(iter: &str, anchor: DateTime<Tz>) -> Result<(RRule<Unvalidate
     Ok((unvalidated, RRuleSet::new(anchor).rrule(rule)))
 }
 
+/// Check that `iter` parses and, given an anchor, makes a usable schedule
+/// from it, so that completing the task later can succeed.
+///
+/// A rule whose `UNTIL` is already past is accepted, as completion treats it
+/// as a series that has run out rather than an error.
+pub(super) fn check(iter: &str, anchor: Option<DateTime<Tz>>) -> Result<()> {
+    if iter.trim().is_empty() {
+        return Err(Error::Usage(
+            "Iterative tasks require a non-empty 'iter' value.".into(),
+        ));
+    }
+    let rule = str2rrule(iter)?;
+    let Some(anchor) = anchor else {
+        return Ok(());
+    };
+    match without_count(&rule)?.validate(anchor) {
+        Ok(_)
+        | Err(rrule::RRuleError::ValidationError(rrule::ValidationError::UntilBeforeStart {
+            ..
+        })) => Ok(()),
+        Err(e) => Err(Error::Usage(format!(
+            "iter {iter:?} is not a valid rule for this task's dates ({e})."
+        ))),
+    }
+}
+
 /// Converts an iteration description string to a RRule.
 ///
 /// String format check order:

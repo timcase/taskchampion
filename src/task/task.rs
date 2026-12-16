@@ -26,6 +26,16 @@ use uuid::Uuid;
 #[cfg(feature = "iterative-tasks")]
 const ITERATIVE_NAMESPACE: Uuid = Uuid::from_u128(0x6ab813ab_3ff5_56f4_820e_31ada24844af);
 
+/// Check that `t` names an iteration type.
+#[cfg(feature = "iterative-tasks")]
+fn check_iter_type(t: &str) -> Result<()> {
+    IterType::from_str(t).map(|_| ()).map_err(|e| {
+        Error::Usage(format!(
+            "iter_type {t:?} is not fixed, fixed+ or chained ({e})."
+        ))
+    })
+}
+
 /// A task, with a high-level interface.
 ///
 /// Building on [`crate::TaskData`], this type implements the task model, with ergonomic APIs to
@@ -372,13 +382,7 @@ impl Task {
             // There is no default iteration type or first date. Choosing them is
             // left to the client.
             match self.data.get("iter_type") {
-                Some(t) => {
-                    IterType::from_str(t).map_err(|e| {
-                        Error::Usage(format!(
-                            "iter_type {t:?} is not fixed, fixed+ or chained ({e})."
-                        ))
-                    })?;
-                }
+                Some(t) => check_iter_type(t)?,
                 None => {
                     return Err(Error::Usage(
                         "Iterative tasks require an 'iter_type' of fixed, fixed+ or chained."
@@ -655,11 +659,69 @@ impl Task {
         self.set_timestamp(Prop::Modified.as_ref(), Some(modified), ops)
     }
 
+    /// Set the rule that an iterative task repeats on.
+    ///
+    /// `Some(iter)` must parse as a rule, or this returns an error and changes
+    /// nothing. Setting `iter` does not by itself make a task iterative: set
+    /// its status to [`Status::Iterative`] for that.
+    ///
+    /// `None` ends an iterative series: the task becomes pending, keeping its
+    /// dates, and loses `iter`, `iter_type` and `iter_count`, so a later
+    /// `iter` starts a new series at 1.
+    #[cfg(feature = "iterative-tasks")]
+    pub fn set_iter(&mut self, iter: Option<&str>, ops: &mut Operations) -> Result<()> {
+        match iter {
+            Some(iter) => {
+                iter::check(iter, self.schedule_anchor_local())?;
+                self.set_value("iter", Some(iter.to_string()), ops)
+            }
+            None => {
+                if self.get_status() == Status::Iterative {
+                    self.set_status(Status::Pending, ops)?;
+                    self.set_value("iter_type", None, ops)?;
+                    self.set_value("iter_count", None, ops)?;
+                }
+                self.set_value("iter", None, ops)
+            }
+        }
+    }
+
+    /// Set how an iterative task's next date is chosen: `fixed`, `fixed+` or
+    /// `chained`, or their short forms `fx`, `f+` or `fp`, and `ch`.
+    ///
+    /// An iterative task cannot do without one, so `None` is an error on an
+    /// iterative task. To end a series, use `set_iter(None)`.
+    #[cfg(feature = "iterative-tasks")]
+    pub fn set_iter_type(&mut self, iter_type: Option<&str>, ops: &mut Operations) -> Result<()> {
+        match iter_type {
+            Some(t) => {
+                check_iter_type(t)?;
+                self.set_value("iter_type", Some(t.to_string()), ops)
+            }
+            None if self.get_status() == Status::Iterative => Err(Error::Usage(
+                "An iterative task requires an 'iter_type'. To end the series, clear 'iter'."
+                    .into(),
+            )),
+            None => self.set_value("iter_type", None, ops),
+        }
+    }
+
+    /// The task's highest-priority date in the local zone, if it has one.
+    #[cfg(feature = "iterative-tasks")]
+    fn schedule_anchor_local(&self) -> Option<DateTime<rrule::Tz>> {
+        self.schedule_anchor().map(|t| t.with_timezone(&local_tz()))
+    }
+
     /// Set a tasks's property by name.
     ///
     /// This will automatically update the `modified` timestamp if it has not already been
     /// modified, but will recognize modifications of the `modified` property and not make further
     /// updates to it. Use [`TaskData::update`] to modify the task without this behavior.
+    ///
+    /// On an iterative task, a new `iter` or `iter_type` is checked first, and
+    /// one that would make the task impossible to complete is an error that
+    /// changes nothing. Removing either is allowed; see [`Task::set_iter`] for
+    /// ending a series cleanly.
     pub fn set_value<S: Into<String>>(
         &mut self,
         property: S,
@@ -667,6 +729,15 @@ impl Task {
         ops: &mut Operations,
     ) -> Result<()> {
         let property = property.into();
+
+        #[cfg(feature = "iterative-tasks")]
+        if self.get_status() == Status::Iterative {
+            match (property.as_str(), value.as_deref()) {
+                ("iter", Some(iter)) => iter::check(iter, self.schedule_anchor_local())?,
+                ("iter_type", Some(t)) => check_iter_type(t)?,
+                _ => {}
+            }
+        }
 
         // update the modified timestamp unless we are setting it explicitly
         if &property != "modified" && !self.updated_modified {
@@ -2682,5 +2753,104 @@ mod test_setup_iterative_task {
             Some(time_start() + chrono::Duration::weeks(1)),
             "scheduled anchors the schedule and advances one week"
         );
+    }
+
+    #[tokio::test]
+    async fn test_set_value_rejects_bad_iter_on_iterative_task() {
+        mock_time::set(time_start());
+        let (_replica, mut task, mut ops, _uuid) = setup_iterative_task("daily", "fixed").await;
+        let before = ops.len();
+        let result = task.set_value("iter", Some("mwf".into()), &mut ops);
+        mock_time::reset();
+        assert!(matches!(result, Err(Error::Usage(_))));
+        assert_eq!(task.get_value("iter"), Some("daily"));
+        assert_eq!(ops.len(), before, "a rejected edit records no operations");
+    }
+
+    #[tokio::test]
+    async fn test_set_value_rejects_bad_iter_type_on_iterative_task() {
+        mock_time::set(time_start());
+        let (_replica, mut task, mut ops, _uuid) = setup_iterative_task("daily", "fixed").await;
+        let result = task.set_value("iter_type", Some("sideways".into()), &mut ops);
+        mock_time::reset();
+        assert!(matches!(result, Err(Error::Usage(_))));
+        assert_eq!(task.get_value("iter_type"), Some("fixed"));
+    }
+
+    #[tokio::test]
+    async fn test_set_value_accepts_good_iter_edit_and_completes() {
+        mock_time::set(time_start());
+        let (mut replica, mut task, mut ops, uuid) = setup_iterative_task("daily", "fixed").await;
+        task.set_value("iter", Some("weekly".into()), &mut ops)
+            .unwrap();
+        task.set_value("iter_type", Some("ch".into()), &mut ops)
+            .unwrap();
+        task.done(&mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        let succ = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
+        assert_eq!(
+            succ.get_due(),
+            Some(time_start() + chrono::Duration::weeks(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_set_value_does_not_check_iter_on_pending_task() {
+        // A pending task is checked when it becomes iterative instead.
+        let mut replica = Replica::new(InMemoryStorage::new());
+        let mut ops = Operations::new();
+        let mut task = replica.create_task(Uuid::new_v4(), &mut ops).await.unwrap();
+        task.set_value("iter", Some("mwf".into()), &mut ops)
+            .unwrap();
+        task.set_value("iter_type", Some("fixed".into()), &mut ops)
+            .unwrap();
+        task.set_due(Some(time_start()), &mut ops).unwrap();
+        assert!(task.set_status(Status::Iterative, &mut ops).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_set_iter_none_ends_series() {
+        mock_time::set(time_start());
+        let (mut replica, mut task, mut ops, uuid) = setup_iterative_task("daily", "fixed").await;
+        task.set_iter(None, &mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        let task = replica.get_task(uuid).await.unwrap().unwrap();
+        assert_eq!(task.get_status(), Status::Pending);
+        assert_eq!(task.get_value("iter"), None);
+        assert_eq!(task.get_value("iter_type"), None);
+        assert_eq!(task.get_value("iter_count"), None);
+        assert_eq!(task.get_due(), Some(time_start()), "dates are kept");
+    }
+
+    #[tokio::test]
+    async fn test_set_iter_validates_even_when_pending() {
+        let mut replica = Replica::new(InMemoryStorage::new());
+        let mut ops = Operations::new();
+        let mut task = replica.create_task(Uuid::new_v4(), &mut ops).await.unwrap();
+        assert!(matches!(
+            task.set_iter(Some("mwf"), &mut ops),
+            Err(Error::Usage(_))
+        ));
+        assert!(task.set_iter(Some(""), &mut ops).is_err());
+        assert_eq!(task.get_value("iter"), None);
+        task.set_iter(Some("every other friday"), &mut ops).unwrap();
+        assert_eq!(task.get_value("iter"), Some("every other friday"));
+    }
+
+    #[tokio::test]
+    async fn test_set_iter_type() {
+        mock_time::set(time_start());
+        let (_replica, mut task, mut ops, _uuid) = setup_iterative_task("daily", "fixed").await;
+        mock_time::reset();
+        assert!(task.set_iter_type(Some("sideways"), &mut ops).is_err());
+        assert!(
+            task.set_iter_type(None, &mut ops).is_err(),
+            "an iterative task needs an iter_type"
+        );
+        assert_eq!(task.get_value("iter_type"), Some("fixed"));
+        task.set_iter_type(Some("fixed+"), &mut ops).unwrap();
+        assert_eq!(task.get_value("iter_type"), Some("fixed+"));
     }
 }
