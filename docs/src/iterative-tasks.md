@@ -76,6 +76,8 @@ The highest-priority of the `due`, `scheduled`, or `wait` dates is used as the f
 
 At this point, an iterative task acts the same as any other task.
 
+While a task is iterative, `Task::set_value` checks a new `iter` or `iter_type` the same way and refuses one that would make the task impossible to complete, so a bad edit fails when it is made rather than at the next completion. `Task::set_iter` and `Task::set_iter_type` check their values whatever the status. Operations applied by sync are not checked.
+
 ### Done
 
 The second time that an Iterative task has special handling is when it has its status set to “Completed” using Task::set_status or Task::done.
@@ -119,7 +121,7 @@ A series ends on its own when the iteration rule runs out: either an instance's 
 There are two ways to end a series early:
 
 - Delete the current instance. Deletion does not create a successor, so the series stops there.
-- Clear `iter`, which makes the task an ordinary one that can then be completed or deleted like any other.
+- Clear `iter`, which makes the task an ordinary one that can then be completed or deleted like any other. `Task::set_iter(None)` does this cleanly: it sets the status to pending and removes `iter_type` and `iter_count`, so a later `iter` starts a new series at 1.
 
 ### Interpreting Incomplete Iterative Tasks
 
