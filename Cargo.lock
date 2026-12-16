@@ -2940,6 +2940,7 @@ dependencies = [
  "aws-smithy-types",
  "byteorder",
  "chrono",
+ "chrono-tz",
  "flate2",
  "getrandom 0.4.3",
  "glob",

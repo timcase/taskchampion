@@ -327,7 +327,39 @@ impl Task {
     /// Set the task's status.
     ///
     /// This also updates the task's "end" property appropriately.
+    ///
+    /// Completing an iterative task computes its successor's dates in the
+    /// process's local time zone. Use [`Task::set_status_in`] to give the zone
+    /// explicitly.
     pub fn set_status(&mut self, status: Status, ops: &mut Operations) -> Result<()> {
+        #[cfg(feature = "iterative-tasks")]
+        return self.set_status_tz(status, local_tz(), ops);
+        #[cfg(not(feature = "iterative-tasks"))]
+        return self.set_status_tz(status, ops);
+    }
+
+    /// Set the task's status, computing any iterative schedule in `tz`.
+    ///
+    /// This is [`Task::set_status`], except that completing an iterative task
+    /// computes its successor's dates in `tz` rather than in the process's
+    /// local time zone. A server acting for users in several zones should
+    /// pass each user's zone here.
+    #[cfg(feature = "iterative-tasks")]
+    pub fn set_status_in(
+        &mut self,
+        status: Status,
+        tz: chrono_tz::Tz,
+        ops: &mut Operations,
+    ) -> Result<()> {
+        self.set_status_tz(status, rrule::Tz::Tz(tz), ops)
+    }
+
+    fn set_status_tz(
+        &mut self,
+        status: Status,
+        #[cfg(feature = "iterative-tasks")] tz: rrule::Tz,
+        ops: &mut Operations,
+    ) -> Result<()> {
         match status {
             Status::Pending | Status::Recurring => {
                 // clear "end" when a task becomes "pending" or "recurring"
@@ -337,7 +369,7 @@ impl Task {
             }
             #[cfg(feature = "iterative-tasks")]
             Status::Completed if self.get_status() == Status::Iterative => {
-                return self.set_iterative_completed(ops);
+                return self.set_iterative_completed(tz, ops);
             }
             Status::Completed | Status::Deleted => {
                 // set "end" when a task is deleted or completed
@@ -347,7 +379,7 @@ impl Task {
             }
             #[cfg(feature = "iterative-tasks")]
             Status::Iterative => {
-                self.set_iterative_status(ops)?;
+                self.set_iterative_status(tz, ops)?;
             }
             Status::Unknown(_) => {}
         }
@@ -367,7 +399,7 @@ impl Task {
     }
 
     #[cfg(feature = "iterative-tasks")]
-    fn set_iterative_status(&mut self, ops: &mut Operations) -> Result<()> {
+    fn set_iterative_status(&mut self, tz: rrule::Tz, ops: &mut Operations) -> Result<()> {
         if let Some(iter) = self.data.get("iter") {
             // There is no default iteration type or first date. Choosing them is
             // left to the client.
@@ -392,7 +424,7 @@ impl Task {
                     "Iterative tasks require a 'due', 'scheduled' or 'wait' date.".into(),
                 ));
             };
-            let dt_start = anchor_date.with_timezone(&local_tz());
+            let dt_start = anchor_date.with_timezone(&tz);
             // Check that the `iter` is parseable
             iter::bake(iter, dt_start)?;
             // Set the initial series count if not set. 1-based, since it is a count.
@@ -412,7 +444,7 @@ impl Task {
     }
 
     #[cfg(feature = "iterative-tasks")]
-    fn set_iterative_completed(&mut self, ops: &mut Operations) -> Result<()> {
+    fn set_iterative_completed(&mut self, tz: rrule::Tz, ops: &mut Operations) -> Result<()> {
         let now = utc_timestamp(utc_now().timestamp());
         let uuid = self.get_uuid();
 
@@ -459,13 +491,13 @@ impl Task {
         // Anchor the schedule off the highest-priority present date.
         let anchor_old = self
             .schedule_anchor()
-            .map(|t| t.with_timezone(&local_tz()))
+            .map(|t| t.with_timezone(&tz))
             .ok_or_else(|| {
                 Error::Iterative(format!(
                     "Task {uuid}: has no due, scheduled or wait date to schedule from. Add one with `task edit`."
                 ))
             })?;
-        let now_local = utc_now().with_timezone(&local_tz());
+        let now_local = utc_now().with_timezone(&tz);
         let next_anchor = match iter_type {
             IterType::Fixed => {
                 // First occurrence strictly after the anchor date.
@@ -525,7 +557,7 @@ impl Task {
         };
         if cap.is_none_or(|c| pos.saturating_add(1) <= c) {
             if let Some(next_anchor) = next_anchor {
-                self.spawn_successor(next_anchor, anchor_old, pos, now, ops)?;
+                self.spawn_successor(next_anchor, anchor_old, pos, now, tz, ops)?;
             }
         }
         // Finally, complete the task.
@@ -553,6 +585,7 @@ impl Task {
         anchor_old: DateTime<rrule::Tz>,
         iter_count: u32,
         now: Timestamp,
+        tz: rrule::Tz,
         ops: &mut Operations,
     ) -> Result<()> {
         let self_uuid = self.get_uuid();
@@ -597,12 +630,11 @@ impl Task {
 
         // Advance each present date by the same delta as the anchor, with local
         // DST awareness.
-        let naive_delta =
-            next_anchor.with_timezone(&local_tz()).naive_local() - anchor_old.naive_local();
+        let naive_delta = next_anchor.with_timezone(&tz).naive_local() - anchor_old.naive_local();
         let raw_delta = next_anchor - anchor_old.with_timezone(&Utc);
         let shift = |date: Timestamp| -> Timestamp {
-            let naive = date.with_timezone(&local_tz()).naive_local() + naive_delta;
-            match local_tz().from_local_datetime(&naive) {
+            let naive = date.with_timezone(&tz).naive_local() + naive_delta;
+            match tz.from_local_datetime(&naive) {
                 chrono::LocalResult::Single(t) => t.with_timezone(&Utc),
                 chrono::LocalResult::Ambiguous(earliest, _) => earliest.with_timezone(&Utc),
                 // Nonexistent local time due to spring-forward, leap seconds etc:
@@ -707,8 +739,18 @@ impl Task {
     }
 
     /// Mark this task as complete
+    ///
+    /// For an iterative task, the successor's dates are computed in the
+    /// process's local time zone. Use [`Task::done_in`] to give the zone
+    /// explicitly.
     pub fn done(&mut self, ops: &mut Operations) -> Result<()> {
         self.set_status(Status::Completed, ops)
+    }
+
+    /// Mark this task as complete, computing any iterative schedule in `tz`.
+    #[cfg(feature = "iterative-tasks")]
+    pub fn done_in(&mut self, tz: chrono_tz::Tz, ops: &mut Operations) -> Result<()> {
+        self.set_status_in(Status::Completed, tz, ops)
     }
 
     /// Mark this task as deleted.
@@ -2681,6 +2723,75 @@ mod test_setup_iterative_task {
             succ.get_scheduled(),
             Some(time_start() + chrono::Duration::weeks(1)),
             "scheduled anchors the schedule and advances one week"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_done_in_uses_given_zone_not_local() {
+        // The process zone is UTC, but the user is in New York. A daily 08:00
+        // EST task completed the day before spring-forward should next be due
+        // at 08:00 EDT (12:00 UTC), not 13:00 UTC.
+        let ny = chrono_tz::America::New_York;
+        let completed_at = Utc.with_ymd_and_hms(2026, 3, 7, 13, 0, 0).unwrap();
+        mock_tz::set(rrule::Tz::UTC);
+        mock_time::set(completed_at);
+        let (mut replica, mut task, mut ops, uuid) = setup_iterative_task("daily", "fixed").await;
+        mock_time::set(completed_at);
+        task.done_in(ny, &mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        mock_tz::reset();
+
+        let succ = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
+        assert_eq!(
+            succ.get_due(),
+            Some(Utc.with_ymd_and_hms(2026, 3, 8, 12, 0, 0).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_done_still_uses_local_zone() {
+        // Without a zone, the same completion is computed in the process zone,
+        // UTC here, so the time of day does not move.
+        let completed_at = Utc.with_ymd_and_hms(2026, 3, 7, 13, 0, 0).unwrap();
+        mock_tz::set(rrule::Tz::UTC);
+        mock_time::set(completed_at);
+        let (mut replica, mut task, mut ops, uuid) = setup_iterative_task("daily", "fixed").await;
+        mock_time::set(completed_at);
+        task.done(&mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        mock_tz::reset();
+
+        let succ = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
+        assert_eq!(
+            succ.get_due(),
+            Some(Utc.with_ymd_and_hms(2026, 3, 8, 13, 0, 0).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_set_status_in_weekday_rule_follows_given_zone() {
+        // 2026-01-10 03:00 UTC is Saturday in UTC but still Friday 22:00 in
+        // New York. A chained "weekdays" task completed then is next due on
+        // Monday 22:00 New York, i.e. Tuesday 03:00 UTC. Computed in UTC it
+        // would be Monday 03:00 UTC.
+        let ny = chrono_tz::America::New_York;
+        let completed_at = Utc.with_ymd_and_hms(2026, 1, 10, 3, 0, 0).unwrap();
+        mock_tz::set(rrule::Tz::UTC);
+        mock_time::set(completed_at);
+        let (mut replica, mut task, mut ops, uuid) =
+            setup_iterative_task("weekdays", "chained").await;
+        mock_time::set(completed_at);
+        task.set_status_in(Status::Completed, ny, &mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        mock_tz::reset();
+
+        let succ = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
+        assert_eq!(
+            succ.get_due(),
+            Some(Utc.with_ymd_and_hms(2026, 1, 13, 3, 0, 0).unwrap())
         );
     }
 }

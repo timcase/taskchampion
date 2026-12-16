@@ -33,3 +33,8 @@ pub use uuid::Uuid;
 
 /// Re-exported chrono module.
 pub use chrono;
+
+/// Re-exported chrono-tz module, for the time zones taken by
+/// [`Task::set_status_in`] and [`Task::done_in`].
+#[cfg(feature = "iterative-tasks")]
+pub use chrono_tz;

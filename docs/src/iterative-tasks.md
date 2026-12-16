@@ -137,7 +137,7 @@ All applications that haven’t been updated to recognize the Iterative status m
 
 ### Scheduling Timezone and Cross-Replica Convergence
 
-Schedules are computed in the completing replica's local timezone.
+Schedules are computed in the completing replica's local timezone, unless the front end gives a zone explicitly with `Task::set_status_in()` or `Task::done_in()`. A server that completes tasks for users in several zones should pass each user's zone, since the process's own zone is unlikely to match any of them.
 
 If two replicas in different timezones complete the same occurrence before syncing, each computes the next occurrence in its own timezone. Because the successor UUID is deterministic, both replicas still produce the same successor task rather than duplicates.
 
