@@ -36,6 +36,36 @@ impl TaskData {
     }
 
     /// Get this task's UUID.
+    /// The dates of up to `limit` occurrences of an iterative series that
+    /// come after this one, strictly after `after`, for showing a task's
+    /// upcoming dates in a calendar or agenda view. Nothing is changed.
+    ///
+    /// Each date is the anchor an occurrence would have: its `due`, else
+    /// `scheduled`, else `wait`, computed in `tz`. The series is walked from
+    /// this task's `iter_count`, so the list stops early once the rule's
+    /// `COUNT` or `UNTIL` is reached: a rule for three occurrences at
+    /// `iter_count` 1 gives two dates. Occurrences are taken to be completed
+    /// on time: `fixed+` treats `after` as now, and `chained` takes each
+    /// occurrence as completed on its own date, or at `after` if that is
+    /// later.
+    ///
+    /// Returns an error when the task lacks a usable `iter`, `iter_type` or
+    /// anchor date. The status is not checked, so a pending task with `iter`
+    /// and `iter_type` can be previewed before it is made iterative. Dates are
+    /// whole seconds, as rules cannot represent less.
+    ///
+    /// This is [`Task::upcoming_occurrences`](crate::Task::upcoming_occurrences)
+    /// for callers that hold only the task's data.
+    #[cfg(feature = "iterative-tasks")]
+    pub fn upcoming_occurrences(
+        &self,
+        after: chrono::DateTime<Utc>,
+        tz: chrono_tz::Tz,
+        limit: usize,
+    ) -> crate::errors::Result<Vec<chrono::DateTime<Utc>>> {
+        super::task::upcoming_occurrences(self, after, tz, limit)
+    }
+
     pub fn get_uuid(&self) -> Uuid {
         self.uuid
     }

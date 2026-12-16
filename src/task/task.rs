@@ -403,9 +403,7 @@ impl Task {
     /// The task's highest-priority date
     #[cfg(feature = "iterative-tasks")]
     fn schedule_anchor(&self) -> Option<DateTime<Utc>> {
-        self.get_due()
-            .or_else(|| self.get_scheduled())
-            .or_else(|| self.get_wait())
+        schedule_anchor(&self.data)
     }
 
     #[cfg(feature = "iterative-tasks")]
@@ -447,160 +445,31 @@ impl Task {
         }
     }
 
-    /// The date of the occurrence after this one in an iterative series.
+    /// The dates of up to `limit` occurrences of an iterative series that
+    /// come after this one, strictly after `after`, for showing a task's
+    /// upcoming dates in a calendar or agenda view. Nothing is changed.
     ///
-    /// This is the date that completing the task at `completed_at` would give
-    /// its successor's anchor, its highest-priority date of `due`,
-    /// `scheduled` and `wait`, with the schedule computed in `tz`. The task is
-    /// not changed. It returns `None` when the series has run out, either by
-    /// the rule's `UNTIL` or by its `COUNT`, and an error when the task lacks
-    /// a usable `iter`, `iter_type` or anchor date. The task's status is not
-    /// checked, so a pending task with `iter` and `iter_type` can be
-    /// previewed before it is made iterative.
+    /// Each date is the anchor an occurrence would have: its `due`, else
+    /// `scheduled`, else `wait`, computed in `tz`. The series is walked from
+    /// this task's `iter_count`, so the list stops early once the rule's
+    /// `COUNT` or `UNTIL` is reached: a rule for three occurrences at
+    /// `iter_count` 1 gives two dates. Occurrences are taken to be completed
+    /// on time: `fixed+` treats `after` as now, and `chained` takes each
+    /// occurrence as completed on its own date, or at `after` if that is
+    /// later.
     ///
-    /// `from` replaces the task's anchor date, so a caller can project a
-    /// series forward by passing each result back in. A `chained` series
-    /// counts from `completed_at`, not from the anchor, so `from` has no
-    /// effect on it: project it by passing each result back in as
-    /// `completed_at` instead. `COUNT` is checked
-    /// against this task's `iter_count` alone, which a projection does not
-    /// advance.
-    ///
-    /// Times are truncated to whole seconds, as rules cannot represent less.
+    /// Returns an error when the task lacks a usable `iter`, `iter_type` or
+    /// anchor date. The status is not checked, so a pending task with `iter`
+    /// and `iter_type` can be previewed before it is made iterative. Dates are
+    /// whole seconds, as rules cannot represent less.
     #[cfg(feature = "iterative-tasks")]
-    pub fn next_occurrence(
+    pub fn upcoming_occurrences(
         &self,
-        from: Option<DateTime<Utc>>,
-        completed_at: DateTime<Utc>,
+        after: DateTime<Utc>,
         tz: chrono_tz::Tz,
-    ) -> Result<Option<DateTime<Utc>>> {
-        let from = from.map(|t| utc_timestamp(t.timestamp()));
-        let completed_at = utc_timestamp(completed_at.timestamp());
-        let (_, next, _) = self.schedule_next(from, completed_at, rrule::Tz::Tz(tz))?;
-        Ok(next)
-    }
-
-    /// Compute the next anchor date of an iterative series.
-    ///
-    /// Returns the current anchor in `tz`, the next anchor or `None` if the
-    /// series is exhausted, and the current position in the series.
-    #[cfg(feature = "iterative-tasks")]
-    fn schedule_next(
-        &self,
-        from: Option<Timestamp>,
-        completed_at: Timestamp,
-        tz: rrule::Tz,
-    ) -> Result<(DateTime<rrule::Tz>, Option<Timestamp>, u32)> {
-        let uuid = self.get_uuid();
-
-        let iter_type = match self.data.get("iter_type") {
-            Some(t) => IterType::from_str(t)
-                .map_err(|e| Error::Iterative(format!("Couldn't parse iter type {}", e)))?,
-            None => {
-                return Err(Error::Iterative(format!(
-                    "Task {uuid}: has no iter_type. Set it to fixed, fixed+ or chained with `task edit`."
-                )))
-            }
-        };
-        let iter_str = self.data.get("iter").ok_or_else(|| {
-            Error::Iterative(format!("Task {uuid}: has iterative status but no iter."))
-        })?;
-        let unvalidated = iter::str2rrule(iter_str).map_err(|e| {
-            Error::Iterative(format!(
-                "Task {uuid}: iter {iter_str:?} could not be parsed ({e}).."
-            ))
-        })?;
-        let schedule = iter::without_count(&unvalidated)?;
-        // A rule whose UNTIL has passed is an exhausted series rather than an
-        // error, so it yields no set instead of failing.
-        let anchored_set = |anchor: DateTime<rrule::Tz>| -> Result<Option<RRuleSet>> {
-            match schedule.clone().validate(anchor) {
-                Ok(rule) => Ok(Some(RRuleSet::new(anchor).rrule(rule))),
-                Err(rrule::RRuleError::ValidationError(
-                    rrule::ValidationError::UntilBeforeStart { .. },
-                )) => Ok(None),
-                Err(e) => Err(Error::Iterative(format!(
-                    "Task {uuid}: stored iter is not valid for this task's dates ({e})."
-                ))),
-            }
-        };
-        // The first occurrence strictly after `cutoff`. This filters the
-        // iterator directly because rrule's `after()` is inclusive despite its
-        // docs, and `limit()` keeps rrule's iteration guard armed.
-        let first_after = |set: RRuleSet, cutoff: DateTime<rrule::Tz>| {
-            let set = set.limit();
-            (&set).into_iter().find(|d| *d > cutoff).map(|d| d.to_utc())
-        };
-        // Anchor the schedule off `from`, or else the highest-priority
-        // present date.
-        let anchor_old = from
-            .or_else(|| self.schedule_anchor())
-            .map(|t| t.with_timezone(&tz))
-            .ok_or_else(|| {
-                Error::Iterative(format!(
-                    "Task {uuid}: has no due, scheduled or wait date to schedule from. Add one with `task edit`."
-                ))
-            })?;
-        let now_local = completed_at.with_timezone(&tz);
-        let next_anchor = match iter_type {
-            IterType::Fixed => {
-                // First occurrence strictly after the anchor date.
-                anchored_set(anchor_old)?.and_then(|set| first_after(set, anchor_old))
-            }
-            IterType::FixedPlus => {
-                // Strictly after both now and the completed occurrence, so it
-                // skips missed occurrences but still advances when completed early.
-                let cutoff = std::cmp::max(now_local, anchor_old);
-                anchored_set(anchor_old)?.and_then(|set| first_after(set, cutoff))
-            }
-            IterType::Chained => {
-                // Chained schedules the next occurrence after the completion
-                // time. Anchoring at "now" makes now itself the first
-                // occurrence, so it has to be skipped.
-                let freq = unvalidated.get_freq();
-                let period = |dt: &DateTime<rrule::Tz>| -> Option<(i32, u32)> {
-                    match freq {
-                        rrule::Frequency::Daily => Some((dt.year(), dt.ordinal())),
-                        rrule::Frequency::Weekly => {
-                            let w = dt.iso_week();
-                            Some((w.year(), w.week()))
-                        }
-                        rrule::Frequency::Monthly => Some((dt.year(), dt.month())),
-                        rrule::Frequency::Yearly => Some((dt.year(), 0)),
-                        _ => None,
-                    }
-                };
-                let now_period = if iter::selects_within_period(&unvalidated) {
-                    None
-                } else {
-                    period(&now_local)
-                };
-                anchored_set(now_local)?.and_then(|set| {
-                    let set = set.limit();
-                    (&set)
-                        .into_iter()
-                        .find(|d| match now_period {
-                            Some(np) => period(d) != Some(np),
-                            None => *d > now_local,
-                        })
-                        .map(|d| d.to_utc())
-                })
-            }
-        };
-
-        // There is a next occurrence only if the schedule yields one and the
-        // series has not reached its rrule COUNT length.
-        let cap = unvalidated.get_count();
-        let pos = match self.data.get("iter_count") {
-            Some(s) => s.parse::<u32>().map_err(|e| {
-                Error::Iterative(format!(
-                    "Task {uuid}: iter_count {s:?} is not a number ({e}). Correct it with `task edit`."
-                ))
-            })?,
-            None => 1,
-        };
-        let next_anchor = next_anchor.filter(|_| cap.is_none_or(|c| pos.saturating_add(1) <= c));
-        Ok((anchor_old, next_anchor, pos))
+        limit: usize,
+    ) -> Result<Vec<DateTime<Utc>>> {
+        upcoming_occurrences(&self.data, after, tz, limit)
     }
 
     #[cfg(feature = "iterative-tasks")]
@@ -608,9 +477,9 @@ impl Task {
         let now = utc_timestamp(utc_now().timestamp());
         // Compute the next occurrence's date from the current schedule before
         // changing anything.
-        let (anchor_old, next_anchor, pos) = self.schedule_next(None, now, tz)?;
-        if let Some(next_anchor) = next_anchor {
-            self.spawn_successor(next_anchor, anchor_old, pos, now, tz, ops)?;
+        let step = next_occurrence(&self.data, None, now, tz)?;
+        if let Some(next) = step.next.filter(|_| step.within_count(step.pos)) {
+            self.spawn_successor(next, step.anchor, step.pos, now, tz, ops)?;
         }
         // Finally, complete the task.
         self.set_value(
@@ -1049,6 +918,210 @@ impl Task {
             || key.starts_with("dep_")
             || key == "iter_count"
     }
+}
+
+/// The highest-priority of a task's `due`, `scheduled` and `wait` dates.
+#[cfg(feature = "iterative-tasks")]
+fn schedule_anchor(data: &TaskData) -> Option<Timestamp> {
+    [Prop::Due.as_ref(), "scheduled", Prop::Wait.as_ref()]
+        .into_iter()
+        .find_map(|p| data.get(p)?.parse().ok().map(utc_timestamp))
+}
+
+/// One step of an iterative series, as computed by [`next_occurrence`].
+#[cfg(feature = "iterative-tasks")]
+struct NextOccurrence {
+    /// The anchor the step was taken from, in the schedule's zone.
+    anchor: DateTime<rrule::Tz>,
+    /// The rule's next date, or `None` if its `UNTIL` has passed. This does
+    /// not account for `COUNT`; see [`NextOccurrence::within_count`].
+    next: Option<Timestamp>,
+    /// The position in the series of the occurrence being completed.
+    pos: u32,
+    /// The rule's `COUNT`, if any.
+    cap: Option<u32>,
+    iter_type: IterType,
+}
+
+#[cfg(feature = "iterative-tasks")]
+impl NextOccurrence {
+    /// Whether an occurrence after position `pos` is within the rule's
+    /// `COUNT`.
+    fn within_count(&self, pos: u32) -> bool {
+        self.cap.is_none_or(|c| pos.saturating_add(1) <= c)
+    }
+}
+
+/// Compute the occurrence after the current one in an iterative series.
+///
+/// This is the single implementation of iterative scheduling: completion
+/// and [`upcoming_occurrences`] both use it. `from` replaces the task's
+/// anchor date, and `completed_at` is when the current occurrence is taken
+/// to be completed.
+#[cfg(feature = "iterative-tasks")]
+fn next_occurrence(
+    data: &TaskData,
+    from: Option<Timestamp>,
+    completed_at: Timestamp,
+    tz: rrule::Tz,
+) -> Result<NextOccurrence> {
+    let uuid = data.get_uuid();
+
+    let iter_type = match data.get("iter_type") {
+        Some(t) => IterType::from_str(t)
+            .map_err(|e| Error::Iterative(format!("Couldn't parse iter type {}", e)))?,
+        None => {
+            return Err(Error::Iterative(format!(
+            "Task {uuid}: has no iter_type. Set it to fixed, fixed+ or chained with `task edit`."
+        )))
+        }
+    };
+    let iter_str = data.get("iter").ok_or_else(|| {
+        Error::Iterative(format!("Task {uuid}: has iterative status but no iter."))
+    })?;
+    let unvalidated = iter::str2rrule(iter_str).map_err(|e| {
+        Error::Iterative(format!(
+            "Task {uuid}: iter {iter_str:?} could not be parsed ({e}).."
+        ))
+    })?;
+    let schedule = iter::without_count(&unvalidated)?;
+    // A rule whose UNTIL has passed is an exhausted series rather than an
+    // error, so it yields no set instead of failing.
+    let anchored_set = |anchor: DateTime<rrule::Tz>| -> Result<Option<RRuleSet>> {
+        match schedule.clone().validate(anchor) {
+            Ok(rule) => Ok(Some(RRuleSet::new(anchor).rrule(rule))),
+            Err(rrule::RRuleError::ValidationError(rrule::ValidationError::UntilBeforeStart {
+                ..
+            })) => Ok(None),
+            Err(e) => Err(Error::Iterative(format!(
+                "Task {uuid}: stored iter is not valid for this task's dates ({e})."
+            ))),
+        }
+    };
+    // The first occurrence strictly after `cutoff`. This filters the
+    // iterator directly because rrule's `after()` is inclusive despite its
+    // docs, and `limit()` keeps rrule's iteration guard armed.
+    let first_after = |set: RRuleSet, cutoff: DateTime<rrule::Tz>| {
+        let set = set.limit();
+        (&set).into_iter().find(|d| *d > cutoff).map(|d| d.to_utc())
+    };
+    // Anchor the schedule off `from`, or else the highest-priority
+    // present date.
+    let anchor_old = from
+        .or_else(|| schedule_anchor(data))
+        .map(|t| t.with_timezone(&tz))
+        .ok_or_else(|| {
+            Error::Iterative(format!(
+                "Task {uuid}: has no due, scheduled or wait date to schedule from. Add one with `task edit`."
+            ))
+        })?;
+    let now_local = completed_at.with_timezone(&tz);
+    let next = match iter_type {
+        IterType::Fixed => {
+            // First occurrence strictly after the anchor date.
+            anchored_set(anchor_old)?.and_then(|set| first_after(set, anchor_old))
+        }
+        IterType::FixedPlus => {
+            // Strictly after both now and the completed occurrence, so it
+            // skips missed occurrences but still advances when completed early.
+            let cutoff = std::cmp::max(now_local, anchor_old);
+            anchored_set(anchor_old)?.and_then(|set| first_after(set, cutoff))
+        }
+        IterType::Chained => {
+            // Chained schedules the next occurrence after the completion
+            // time. Anchoring at "now" makes now itself the first
+            // occurrence, so it has to be skipped.
+            let freq = unvalidated.get_freq();
+            let period = |dt: &DateTime<rrule::Tz>| -> Option<(i32, u32)> {
+                match freq {
+                    rrule::Frequency::Daily => Some((dt.year(), dt.ordinal())),
+                    rrule::Frequency::Weekly => {
+                        let w = dt.iso_week();
+                        Some((w.year(), w.week()))
+                    }
+                    rrule::Frequency::Monthly => Some((dt.year(), dt.month())),
+                    rrule::Frequency::Yearly => Some((dt.year(), 0)),
+                    _ => None,
+                }
+            };
+            let now_period = if iter::selects_within_period(&unvalidated) {
+                None
+            } else {
+                period(&now_local)
+            };
+            anchored_set(now_local)?.and_then(|set| {
+                let set = set.limit();
+                (&set)
+                    .into_iter()
+                    .find(|d| match now_period {
+                        Some(np) => period(d) != Some(np),
+                        None => *d > now_local,
+                    })
+                    .map(|d| d.to_utc())
+            })
+        }
+    };
+
+    // The rule's COUNT, if any, and this occurrence's place in the series.
+    let cap = unvalidated.get_count();
+    let pos = match data.get("iter_count") {
+        Some(s) => s.parse::<u32>().map_err(|e| {
+            Error::Iterative(format!(
+                "Task {uuid}: iter_count {s:?} is not a number ({e}). Correct it with `task edit`."
+            ))
+        })?,
+        None => 1,
+    };
+
+    Ok(NextOccurrence {
+        anchor: anchor_old,
+        next,
+        pos,
+        cap,
+        iter_type,
+    })
+}
+
+/// Upper bound on the steps [`upcoming_occurrences`] takes, so that an old
+/// anchor with a short interval cannot make it walk without end.
+#[cfg(feature = "iterative-tasks")]
+const MAX_UPCOMING_STEPS: usize = 100_000;
+
+/// See [`Task::upcoming_occurrences`].
+#[cfg(feature = "iterative-tasks")]
+pub(super) fn upcoming_occurrences(
+    data: &TaskData,
+    after: DateTime<Utc>,
+    tz: chrono_tz::Tz,
+    limit: usize,
+) -> Result<Vec<DateTime<Utc>>> {
+    let tz = rrule::Tz::Tz(tz);
+    let after = utc_timestamp(after.timestamp());
+    // The current occurrence: its date, its place in the series and its type.
+    // This also reports a task that cannot be scheduled, even for limit 0.
+    let current = next_occurrence(data, None, after, tz)?;
+    let chained = current.iter_type == IterType::Chained;
+    let mut from = current.anchor.with_timezone(&Utc);
+    let mut pos = current.pos;
+    let mut found = Vec::new();
+    for _ in 0..MAX_UPCOMING_STEPS {
+        if found.len() >= limit {
+            break;
+        }
+        // Chained counts from completion: take each occurrence as completed
+        // on its own date, or at `after` if that is later.
+        let completed_at = if chained { from.max(after) } else { after };
+        let step = next_occurrence(data, Some(from), completed_at, tz)?;
+        let Some(next) = step.next.filter(|_| step.within_count(pos)) else {
+            break;
+        };
+        if next > after {
+            found.push(next);
+        }
+        pos = pos.saturating_add(1);
+        from = next;
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -3013,58 +3086,145 @@ mod test_setup_iterative_task {
         assert_eq!(task.get_value("iter_type"), Some("fixed+"));
     }
 
-    #[tokio::test]
-    async fn test_next_occurrence_matches_successor() {
-        // For each type, the preview equals the successor that completing at
-        // the same moment creates, and the preview changes nothing.
-        for iter_type in ["fixed", "fixed+", "chained"] {
-            mock_tz::set(rrule::Tz::UTC);
-            mock_time::set(time_start());
-            let (mut replica, mut task, mut ops, uuid) =
-                setup_iterative_task("weekly", iter_type).await;
-            mock_time::set(time_twenty_four_days_later());
-            let before = ops.len();
-            let preview = task
-                .next_occurrence(None, time_twenty_four_days_later(), chrono_tz::UTC)
-                .unwrap();
-            assert_eq!(ops.len(), before, "{iter_type}: preview records nothing");
-            task.done(&mut ops).unwrap();
+    /// Complete the live occurrence of a series `n` times, each at its own
+    /// due date, and return the successive due dates.
+    async fn complete_on_time(
+        replica: &mut Replica<InMemoryStorage>,
+        mut uuid: Uuid,
+        n: usize,
+    ) -> Vec<DateTime<Utc>> {
+        let mut dues = vec![];
+        for _ in 0..n {
+            let mut task = replica.get_task(uuid).await.unwrap().unwrap();
+            mock_time::set(task.get_due().unwrap());
+            let mut ops = Operations::new();
+            done_utc(&mut task, &mut ops);
             replica.commit_operations(ops).await.unwrap();
-            mock_time::reset();
-            mock_tz::reset();
-            let succ = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
-            assert_eq!(preview, succ.get_due(), "{iter_type}");
+            uuid = successor_of(uuid);
+            match replica.get_task(uuid).await.unwrap() {
+                Some(succ) => dues.push(succ.get_due().unwrap()),
+                None => break,
+            }
         }
+        mock_time::reset();
+        dues
+    }
+
+    /// Complete `task` with the process zone mocked to UTC.
+    fn done_utc(task: &mut Task, ops: &mut Operations) {
+        mock_tz::set(rrule::Tz::UTC);
+        task.done(ops).unwrap();
+        mock_tz::reset();
     }
 
     #[tokio::test]
-    async fn test_next_occurrence_from_projects_forward() {
+    async fn test_upcoming_open_series_fills_limit() {
         mock_time::set(time_start());
         let (_replica, task, _ops, _uuid) = setup_iterative_task("weekly", "fixed").await;
         mock_time::reset();
-        let mut from = None;
-        let mut got = vec![];
-        for _ in 0..3 {
-            let next = task
-                .next_occurrence(from, time_start(), chrono_tz::UTC)
-                .unwrap()
-                .unwrap();
-            got.push(next);
-            from = Some(next);
-        }
         let week = chrono::Duration::weeks(1);
         assert_eq!(
-            got,
-            vec![
-                time_start() + week,
-                time_start() + week * 2,
-                time_start() + week * 3
-            ]
+            task.upcoming_occurrences(time_start(), chrono_tz::UTC, 4)
+                .unwrap(),
+            (1..=4).map(|k| time_start() + week * k).collect::<Vec<_>>()
         );
     }
 
     #[tokio::test]
-    async fn test_next_occurrence_uses_given_zone() {
+    async fn test_upcoming_count_ends_list() {
+        // "Three times": the live occurrence is the first, so two remain;
+        // at the second, one remains.
+        mock_time::set(time_start());
+        let (mut replica, mut task, mut ops, uuid) =
+            setup_iterative_task("FREQ=DAILY;COUNT=3", "fixed").await;
+        mock_time::reset();
+        let day = chrono::Duration::days(1);
+        assert_eq!(
+            task.upcoming_occurrences(time_start(), chrono_tz::UTC, 10)
+                .unwrap(),
+            vec![time_start() + day, time_start() + day * 2]
+        );
+        mock_time::set(time_start());
+        done_utc(&mut task, &mut ops);
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        let second = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
+        assert_eq!(second.get_value("iter_count"), Some("2"));
+        assert_eq!(
+            second
+                .upcoming_occurrences(time_start(), chrono_tz::UTC, 10)
+                .unwrap(),
+            vec![time_start() + day * 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upcoming_until_ends_list() {
+        mock_time::set(time_start());
+        let (_replica, task, _ops, _uuid) =
+            setup_iterative_task("FREQ=DAILY;UNTIL=20260103T120000Z", "fixed").await;
+        mock_time::reset();
+        let day = chrono::Duration::days(1);
+        assert_eq!(
+            task.upcoming_occurrences(time_start(), chrono_tz::UTC, 10)
+                .unwrap(),
+            vec![time_start() + day, time_start() + day * 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upcoming_matches_on_time_completions() {
+        // For each type, the preview equals the dues that completing each
+        // occurrence on its own date produces.
+        for iter_type in ["fixed", "fixed+", "chained"] {
+            for iter in ["weekly", "FREQ=WEEKLY;BYDAY=MO,WE,FR", "monthly"] {
+                mock_time::set(time_start());
+                let (mut replica, task, ops, uuid) = setup_iterative_task(iter, iter_type).await;
+                replica.commit_operations(ops).await.unwrap();
+                mock_time::reset();
+                let preview = task
+                    .upcoming_occurrences(time_start(), chrono_tz::UTC, 5)
+                    .unwrap();
+                let actual = complete_on_time(&mut replica, uuid, 5).await;
+                assert_eq!(preview.len(), 5, "{iter_type} {iter}: open series");
+                assert_eq!(preview, actual, "{iter_type} {iter}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_upcoming_skips_dates_not_after_after() {
+        // An overdue fixed series still walks from its anchor, but returns
+        // only dates after `after`.
+        mock_time::set(time_start());
+        let (_replica, task, _ops, _uuid) = setup_iterative_task("weekly", "fixed").await;
+        mock_time::reset();
+        let got = task
+            .upcoming_occurrences(time_twenty_four_days_later(), chrono_tz::UTC, 2)
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                Utc.with_ymd_and_hms(2026, 1, 29, 0, 0, 0).unwrap(),
+                Utc.with_ymd_and_hms(2026, 2, 5, 0, 0, 0).unwrap()
+            ]
+        );
+        // fixed+ treats `after` as now, giving the same dates here.
+        let (_replica, task, _ops, _uuid) = {
+            mock_time::set(time_start());
+            let r = setup_iterative_task("weekly", "fixed+").await;
+            mock_time::reset();
+            r
+        };
+        assert_eq!(
+            task.upcoming_occurrences(time_twenty_four_days_later(), chrono_tz::UTC, 2)
+                .unwrap(),
+            got
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upcoming_uses_given_zone() {
         // Daily at 08:00 EST, the day before spring-forward: in New York the
         // next one is 08:00 EDT, 12:00 UTC.
         let at = Utc.with_ymd_and_hms(2026, 3, 7, 13, 0, 0).unwrap();
@@ -3072,48 +3232,58 @@ mod test_setup_iterative_task {
         let (_replica, task, _ops, _uuid) = setup_iterative_task("daily", "fixed").await;
         mock_time::reset();
         assert_eq!(
-            task.next_occurrence(None, at, chrono_tz::America::New_York)
+            task.upcoming_occurrences(at, chrono_tz::America::New_York, 1)
                 .unwrap(),
-            Some(Utc.with_ymd_and_hms(2026, 3, 8, 12, 0, 0).unwrap())
+            vec![Utc.with_ymd_and_hms(2026, 3, 8, 12, 0, 0).unwrap()]
         );
         assert_eq!(
-            task.next_occurrence(None, at, chrono_tz::UTC).unwrap(),
-            Some(Utc.with_ymd_and_hms(2026, 3, 8, 13, 0, 0).unwrap())
+            task.upcoming_occurrences(at, chrono_tz::UTC, 1).unwrap(),
+            vec![Utc.with_ymd_and_hms(2026, 3, 8, 13, 0, 0).unwrap()]
         );
     }
 
     #[tokio::test]
-    async fn test_next_occurrence_none_when_series_used_up() {
-        mock_time::set(time_start());
-        let (_replica, task, _ops, _uuid) =
-            setup_iterative_task("FREQ=DAILY;COUNT=1", "fixed").await;
-        let (_replica2, task2, _ops2, _uuid2) =
-            setup_iterative_task("FREQ=DAILY;UNTIL=20260101T120000Z", "fixed").await;
-        mock_time::reset();
-        assert_eq!(
-            task.next_occurrence(None, time_start(), chrono_tz::UTC)
-                .unwrap(),
-            None,
-            "COUNT reached"
-        );
-        assert_eq!(
-            task2
-                .next_occurrence(None, time_start(), chrono_tz::UTC)
-                .unwrap(),
-            None,
-            "UNTIL passed"
-        );
+    async fn test_upcoming_task_and_taskdata_agree() {
+        for (iter, iter_type) in [
+            ("weekly", "fixed"),
+            ("FREQ=DAILY;COUNT=4", "fixed+"),
+            ("weekdays", "chained"),
+        ] {
+            mock_time::set(time_start());
+            let (_replica, task, _ops, _uuid) = setup_iterative_task(iter, iter_type).await;
+            mock_time::reset();
+            let data = task.clone().into_task_data();
+            let after = time_start() + chrono::Duration::hours(1);
+            assert_eq!(
+                task.upcoming_occurrences(after, chrono_tz::UTC, 6).unwrap(),
+                data.upcoming_occurrences(after, chrono_tz::UTC, 6).unwrap(),
+                "{iter} {iter_type}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn test_next_occurrence_errors_without_iter() {
+    async fn test_upcoming_errors_and_limit_zero() {
         let mut replica = Replica::new(InMemoryStorage::new());
         let mut ops = Operations::new();
         let mut task = replica.create_task(Uuid::new_v4(), &mut ops).await.unwrap();
         task.set_due(Some(time_start()), &mut ops).unwrap();
         assert!(matches!(
-            task.next_occurrence(None, time_start(), chrono_tz::UTC),
+            task.upcoming_occurrences(time_start(), chrono_tz::UTC, 3),
             Err(Error::Iterative(_))
         ));
+        assert!(
+            task.upcoming_occurrences(time_start(), chrono_tz::UTC, 0)
+                .is_err(),
+            "an unschedulable task is an error even for limit 0"
+        );
+        mock_time::set(time_start());
+        let (_replica, task, _ops, _uuid) = setup_iterative_task("daily", "fixed").await;
+        mock_time::reset();
+        assert_eq!(
+            task.upcoming_occurrences(time_start(), chrono_tz::UTC, 0)
+                .unwrap(),
+            Vec::<DateTime<Utc>>::new()
+        );
     }
 }
